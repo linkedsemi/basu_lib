@@ -1262,8 +1262,8 @@ static int introspect(int argc, char **argv, void *userdata) {
                 sorted[k++] = m;
         }
 
-        if (result_width > 40)
-                result_width = 40;
+        if (result_width > 60)
+                result_width = 60;
 
         typesafe_qsort(sorted, k, member_compare_funcp);
 
