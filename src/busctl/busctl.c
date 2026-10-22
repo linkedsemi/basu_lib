@@ -221,6 +221,18 @@ static int acquire_bus(bool set_monitor, sd_bus **ret) {
 }
 #endif /* __ZEPHYR__ */
 
+/* Column widths of `busctl list`. The legend and every row -- including the
+ * "-" placeholder rows -- are printed with these widths, and long values are
+ * truncated to them (the precision in "%-*.*s"), so a long process name or
+ * description can no longer push the remaining columns to the right. */
+#define LIST_COL_PID          5
+#define LIST_COL_PROCESS      10
+#define LIST_COL_USER         10
+#define LIST_COL_CONNECTION   13
+#define LIST_COL_UNIT         10
+#define LIST_COL_SESSION      10
+#define LIST_COL_DESCRIPTION  15
+
 static int list_bus_names(int argc, char **argv, void *userdata) {
         _cleanup_bus_ sd_bus *bus = NULL;
         _cleanup_strv_free_ char **acquired = NULL, **activatable = NULL;
@@ -277,7 +289,14 @@ static int list_bus_names(int argc, char **argv, void *userdata) {
 
         if (arg_legend) {
                 printf("%-*s %*s %-*s %-*s %-*s %-*s %-*s %-*s",
-                       (int) max_i, "NAME", 3, "PID", 15, "PROCESS", 15, "USER", 13, "CONNECTION", 25, "UNIT", 10, "SESSION", 19, "DESCRIPTION");
+                       (int) max_i, "NAME",
+                       LIST_COL_PID, "PID",
+                       LIST_COL_PROCESS, "PROCESS",
+                       LIST_COL_USER, "USER",
+                       LIST_COL_CONNECTION, "CONNECTION",
+                       LIST_COL_UNIT, "UNIT",
+                       LIST_COL_SESSION, "SESSION",
+                       LIST_COL_DESCRIPTION, "DESCRIPTION");
 
                 if (arg_show_machine)
                         puts(" MACHINE");
@@ -293,7 +312,14 @@ static int list_bus_names(int argc, char **argv, void *userdata) {
                         /* Activatable */
 
                         printf("%-*s", (int) max_i, *i);
-                        printf("          - -               -                (activatable) -                         -         ");
+                        printf(" %*s %-*s %-*s %-*s %-*s %-*s %-*s",
+                               LIST_COL_PID, "-",
+                               LIST_COL_PROCESS, "-",
+                               LIST_COL_USER, "(activatable)",
+                               LIST_COL_CONNECTION, "-",
+                               LIST_COL_UNIT, "-",
+                               LIST_COL_SESSION, "-",
+                               LIST_COL_DESCRIPTION, "-");
                         if (arg_show_machine)
                                 puts(" -");
                         else
@@ -327,9 +353,16 @@ static int list_bus_names(int argc, char **argv, void *userdata) {
 
                                 sd_bus_creds_get_comm(creds, &comm);
 
-                                printf(" %10lu %-15s", (unsigned long) pid, strna(comm));
+                                /* The precision truncates a long comm to the
+                                 * column width, so it cannot shift the columns
+                                 * that follow (Zephyr thread names are easily
+                                 * longer than 15 chars). */
+                                printf(" %*lu %-*.*s",
+                                       LIST_COL_PID, (unsigned long) pid,
+                                       LIST_COL_PROCESS, LIST_COL_PROCESS, strna(comm));
                         } else
-                                fputs("          - -              ", stdout);
+                                printf(" %*s %-*s", LIST_COL_PID, "-",
+                                       LIST_COL_PROCESS, "-");
 
                         r = sd_bus_creds_get_euid(creds, &uid);
                         if (r >= 0) {
@@ -339,45 +372,49 @@ static int list_bus_names(int argc, char **argv, void *userdata) {
                                 if (!u)
                                         return log_oom();
 
-                                if (strlen(u) > 16)
-                                        u[16] = 0;
-
-                                printf(" %-16s", u);
+                                printf(" %-*.*s", LIST_COL_USER, LIST_COL_USER, u);
                         } else
-                                fputs(" -               ", stdout);
+                                printf(" %-*s", LIST_COL_USER, "-");
 
                         r = sd_bus_creds_get_unique_name(creds, &unique);
                         if (r >= 0)
-                                printf(" %-13s", unique);
+                                printf(" %-*.*s", LIST_COL_CONNECTION, LIST_COL_CONNECTION, unique);
                         else
-                                fputs(" -            ", stdout);
+                                printf(" %-*s", LIST_COL_CONNECTION, "-");
 
                         r = sd_bus_creds_get_unit(creds, &unit);
                         if (r >= 0) {
                                 _cleanup_free_ char *e;
 
-                                e = ellipsize(unit, 25, 100);
+                                e = ellipsize(unit, LIST_COL_UNIT, 100);
                                 if (!e)
                                         return log_oom();
 
-                                printf(" %-25s", e);
+                                printf(" %-*.*s", LIST_COL_UNIT, LIST_COL_UNIT, e);
                         } else
-                                fputs(" -                        ", stdout);
+                                printf(" %-*s", LIST_COL_UNIT, "-");
 
                         r = sd_bus_creds_get_session(creds, &session);
                         if (r >= 0)
-                                printf(" %-10s", session);
+                                printf(" %-*.*s", LIST_COL_SESSION, LIST_COL_SESSION, session);
                         else
-                                fputs(" -         ", stdout);
+                                printf(" %-*s", LIST_COL_SESSION, "-");
 
                         r = sd_bus_creds_get_description(creds, &cn);
                         if (r >= 0)
-                                printf(" %-19s", cn);
+                                printf(" %-*.*s", LIST_COL_DESCRIPTION, LIST_COL_DESCRIPTION, cn);
                         else
-                                fputs(" -                  ", stdout);
+                                printf(" %-*s", LIST_COL_DESCRIPTION, "-");
 
                 } else
-                        printf("          - -               -                -             -                         -          -                  ");
+                        printf(" %*s %-*s %-*s %-*s %-*s %-*s %-*s",
+                               LIST_COL_PID, "-",
+                               LIST_COL_PROCESS, "-",
+                               LIST_COL_USER, "-",
+                               LIST_COL_CONNECTION, "-",
+                               LIST_COL_UNIT, "-",
+                               LIST_COL_SESSION, "-",
+                               LIST_COL_DESCRIPTION, "-");
 
                 if (arg_show_machine) {
                         r = sd_bus_get_name_machine_id(bus, *i, &mid);
@@ -2603,6 +2640,35 @@ int basu_busctl_entry(int argc, char *argv[]) {
          * busctl commands in the same process unlike Linux where each
          * command is a separate process with fresh optind=1). */
         optind = 1;
+
+        /* Reset the global options too. On Linux every busctl run is a fresh
+         * process, so these never leak; here they are static and survive
+         * across shell invocations. Without this, `busctl tree` (which sets
+         * arg_acquired when neither --unique nor --acquired is given) makes
+         * every later `busctl list` filter out all :1.x unique names, because
+         * the "no filter selected -> show everything" default only triggers
+         * when all three are false. Same class of leak for --no-legend
+         * (arg_legend) and --machine (arg_show_machine). */
+        arg_json = JSON_OFF;
+        arg_legend = true;
+        arg_address = NULL;
+        arg_unique = false;
+        arg_acquired = false;
+        arg_activatable = false;
+        arg_show_machine = false;
+        arg_matches = strv_free(arg_matches);
+        arg_transport = BUS_TRANSPORT_LOCAL;
+        arg_user = false;
+        arg_list = false;
+        arg_quiet = false;
+        arg_verbose = false;
+        arg_expect_reply = true;
+        arg_auto_start = true;
+        arg_allow_interactive_authorization = true;
+        arg_augment_creds = true;
+        arg_watch_bind = false;
+        arg_timeout = 0;
+
         return busctl_main(argc, argv);
 }
 #endif
