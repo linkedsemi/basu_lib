@@ -55,7 +55,7 @@ int sd_bus_creds_get_session(const sd_bus_creds *c, const char **ret);
 int sd_bus_creds_get_audit_login_uid(const sd_bus_creds *c, uid_t *uid);
 int sd_bus_creds_get_audit_session_id(const sd_bus_creds *c, uint32_t *id);
 int sd_bus_creds_get_well_known_names(const sd_bus_creds *c, char ***ret);
-int sd_bus_creds_new_from_pid(sd_bus_creds **ret, pid_t pid);
+int sd_bus_creds_new_from_pid(sd_bus_creds **ret, pid_t pid, uint64_t mask);
 
 /* System call implementations needed by basu */
 int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout_ts, const sigset_t *sigmask) {
@@ -385,6 +385,26 @@ struct sd_bus_creds {
 
 typedef struct sd_bus_creds sd_bus_creds;
 
+/* Mask bits consulted by the creds getters below. Duplicated from enum
+ * sd_bus_creds_mask in src/systemd/sd-bus.h because that header cannot be
+ * included here: this file re-declares several creds functions with a
+ * different constness than the public prototypes, so pulling it in is a
+ * conflicting-type error. Keep them in sync if the enum ever changes. */
+#define CREDS_MASK_PID   (1ULL << 0)
+#define CREDS_MASK_UID   (1ULL << 3)
+#define CREDS_MASK_EUID  (1ULL << 4)
+#define CREDS_MASK_SUID  (1ULL << 5)
+#define CREDS_MASK_FSUID (1ULL << 6)
+#define CREDS_MASK_GID   (1ULL << 7)
+#define CREDS_MASK_EGID  (1ULL << 8)
+#define CREDS_MASK_SGID  (1ULL << 9)
+#define CREDS_MASK_FSGID (1ULL << 10)
+
+/* The ids this single-process port can always state truthfully. */
+#define CREDS_MASK_OWN_IDS (CREDS_MASK_PID | \
+                            CREDS_MASK_UID | CREDS_MASK_EUID | CREDS_MASK_SUID | CREDS_MASK_FSUID | \
+                            CREDS_MASK_GID | CREDS_MASK_EGID | CREDS_MASK_SGID | CREDS_MASK_FSGID)
+
 /* Credential management functions */
 sd_bus_creds* bus_creds_new(void) {
     sd_bus_creds *c = malloc(sizeof(sd_bus_creds));
@@ -400,18 +420,45 @@ void bus_creds_done(sd_bus_creds *c) {
     /* Clean up any allocated fields - stub for Zephyr */
 }
 
+/* Zephyr has no /proc, no SCM_CREDENTIALS and no SO_PEERCRED, so there is
+ * nothing to augment here. Do NOT do "c->mask |= mask": mask is only what the
+ * caller *asked for*. Setting those bits claims every field is valid while the
+ * string pointers stay NULL, and bus_creds_dump() dereferences them
+ * unconditionally (busctl status <name> died in strlen(NULL) with a Load
+ * access fault). Whatever we really have (PID/EUID/EGID/unique name) is already
+ * filled in by bus-control.c and bus-socket.c. */
 int bus_creds_add_more(sd_bus_creds *c, uint64_t mask, pid_t pid, pid_t tid) {
     if (!c) return -EINVAL;
-    c->mask |= mask;
-    (void)pid; (void)tid;
+    (void)mask; (void)pid; (void)tid;
     return 0;
 }
 
+/* Copy only the creds this stub actually populated; reporting the full
+ * requested mask has the same "bits set but pointers NULL" problem as above. */
 int bus_creds_extend_by_pid(sd_bus_creds *c, uint64_t mask, sd_bus_creds **ret) {
+    sd_bus_creds *n;
+
     if (!c || !ret) return -EINVAL;
-    *ret = bus_creds_new();
-    if (!*ret) return -ENOMEM;
-    (*ret)->mask = mask;
+
+    n = bus_creds_new();
+    if (!n) return -ENOMEM;
+
+    n->ppid = c->ppid;
+    n->pid = c->pid;
+    n->tid = c->tid;
+    n->uid = c->uid;
+    n->euid = c->euid;
+    n->suid = c->suid;
+    n->fsuid = c->fsuid;
+    n->gid = c->gid;
+    n->egid = c->egid;
+    n->sgid = c->sgid;
+    n->fsgid = c->fsgid;
+
+    n->mask = c->mask & mask;
+    n->augmented = c->augmented & n->mask;
+
+    *ret = n;
     return 0;
 }
 
@@ -455,36 +502,48 @@ int sd_bus_creds_has_effective_cap(sd_bus_creds *c, int capability) {
 
 int sd_bus_creds_get_euid(sd_bus_creds *c, uid_t *uid) {
     if (!c || !uid) return -EINVAL;
+    if (!(c->mask & CREDS_MASK_EUID)) return -ENODATA;
     *uid = c->euid;
     return 0;
 }
 
 int sd_bus_creds_get_uid(sd_bus_creds *c, uid_t *uid) {
     if (!c || !uid) return -EINVAL;
+    if (!(c->mask & CREDS_MASK_UID)) return -ENODATA;
     *uid = c->uid;
     return 0;
 }
 
-/* Stub creds getters - return -ENODATA on Zephyr (no /proc or systemd available) */
+/* Creds getters. Report a field only when it was actually retrieved, -ENODATA
+ * otherwise -- never a value that was never filled in. Numeric fields need the
+ * mask bit (0 is a valid uid/pid); string fields are checked by pointer, which
+ * also keeps a "bit set but pointer NULL" creds from reaching printf("%s").
+ * This is what makes "busctl list" show the real CONNECTION (unique name) and
+ * PID instead of "-": bus-control.c does fill them in, but only the getter can
+ * hand them out. */
 int sd_bus_creds_get_pid(const sd_bus_creds *c, pid_t *pid) {
     if (!c || !pid) return -EINVAL;
-    *pid = 0;
-    return -ENODATA;
+    if (!(c->mask & CREDS_MASK_PID)) return -ENODATA;
+    *pid = c->pid;
+    return 0;
 }
 int sd_bus_creds_get_comm(const sd_bus_creds *c, const char **ret) {
     if (!c || !ret) return -EINVAL;
-    *ret = NULL;
-    return -ENODATA;
+    if (!c->comm) return -ENODATA;
+    *ret = c->comm;
+    return 0;
 }
 int sd_bus_creds_get_unique_name(const sd_bus_creds *c, const char **ret) {
     if (!c || !ret) return -EINVAL;
-    *ret = NULL;
-    return -ENODATA;
+    if (!c->unique_name) return -ENODATA;
+    *ret = c->unique_name;
+    return 0;
 }
 int sd_bus_creds_get_description(const sd_bus_creds *c, const char **ret) {
     if (!c || !ret) return -EINVAL;
-    *ret = NULL;
-    return -ENODATA;
+    if (!c->description) return -ENODATA;
+    *ret = c->description;
+    return 0;
 }
 int sd_bus_creds_get_owner_uid(const sd_bus_creds *c, uid_t *uid) {
     if (!c || !uid) return -EINVAL;
@@ -536,9 +595,36 @@ int sd_bus_creds_get_well_known_names(const sd_bus_creds *c, char ***ret) {
     *ret = NULL;
     return -ENODATA;
 }
-int sd_bus_creds_new_from_pid(sd_bus_creds **ret, pid_t pid) {
+/* Three arguments, like the public prototype in src/systemd/sd-bus.h: the old
+ * two-argument definition only linked by accident (the caller's mask argument
+ * was silently dropped).
+ *
+ * There is exactly one process here, and bus-socket.c hard-codes its identity
+ * into b->ucred (pid 1, uid/gid 0). Reporting that back is truthful, unlike
+ * the previous unconditional -ENODATA which made "busctl status <pid>" fail on
+ * a system where the answer is known. Only ids are synthesized: comm/exe/unit
+ * genuinely need /proc and must stay unset, so their mask bits are never
+ * claimed even when the caller asks for everything. */
+int sd_bus_creds_new_from_pid(sd_bus_creds **ret, pid_t pid, uint64_t mask) {
+    sd_bus_creds *c;
+
     if (!ret) return -EINVAL;
-    *ret = NULL;
-    return -ENODATA;
+    if (pid < 0) return -EINVAL;
+
+    /* 0 means "the calling process". */
+    if (pid != 0 && pid != 1) return -ESRCH;
+
+    c = bus_creds_new();
+    if (!c) return -ENOMEM;
+
+    c->pid = 1;
+    c->ppid = 0;
+    c->uid = c->euid = c->suid = c->fsuid = 0;
+    c->gid = c->egid = c->sgid = c->fsgid = 0;
+
+    c->mask |= mask & CREDS_MASK_OWN_IDS;
+
+    *ret = c;
+    return 0;
 }
 
