@@ -2,8 +2,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <unistd.h>
 
 #include "sd-id128.h"
+
+#ifdef __ZEPHYR__
+#include <zephyr/kernel.h>
+#endif
 
 #include "alloc-util.h"
 #include "hexdecoct.h"
@@ -77,6 +82,109 @@ _public_ int sd_id128_from_string(const char s[], sd_id128_t *ret) {
         return 0;
 }
 
+#ifdef __ZEPHYR__
+
+/* Persistent machine id.
+ *
+ * It lives in the writable data volume (eMMC FAT), not in the rwfs overlay:
+ * overlay is reserved for configuration, this is per-unit identity state. The
+ * volume is not part of an A/B slot, so the id survives a slot switch.
+ *
+ * The path itself is supplied by the application, because the mount point is
+ * an application Kconfig value (CONFIG_FS_ROOT_MNT) that basu cannot see;
+ * hard-coding "/mnt" here would silently rot if that value ever changes.
+ *
+ * The id is created once, from the SoC TRNG (/dev/urandom -> sys_csrand_get()),
+ * and never regenerated afterwards. Everything that needs a stable per-unit
+ * identity derives from it:
+ *
+ *   - dbus-broker's bus machine id   (openbmc_zephyr_app/app/src/dbroker.c)
+ *   - sd_id128_get_machine_app_specific(): IPMI Get Device GUID (netfn 0x06
+ *     cmd 0x08) and the Redfish Managers/bmc UUID
+ *   - the System UUID published as xyz.openbmc_project.Common.UUID:
+ *     IPMI Get System GUID (netfn 0x06 cmd 0x37) and Redfish
+ *     /redfish/v1/Systems/system
+ */
+extern const char *zephyr_machine_id_path(void);
+
+/* Returns 0 on success, a negative errno when the file could not be written.
+ * O_EXCL is passed for the case where the filesystem layer honours it
+ * (littlefs/FatFs on this tree do not propagate it today), so a concurrent
+ * creator is detected when it is; either way the caller re-reads the file
+ * afterwards and uses what is on disk. */
+static int z_machine_id_write(const char *path, sd_id128_t id) {
+        char s[SD_ID128_STRING_MAX + 1];
+        ssize_t n;
+        int fd;
+
+        /* 32 lowercase hex digits plus a newline, i.e. what id128_read() with
+         * ID128_PLAIN accepts (32 or 33 bytes). */
+        sd_id128_to_string(id, s);
+        s[SD_ID128_STRING_MAX - 1] = '\n';
+
+        fd = open(path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOCTTY, 0644);
+        if (fd < 0)
+                return -errno;
+
+        n = write(fd, s, SD_ID128_STRING_MAX);
+        close(fd);
+        if (n != SD_ID128_STRING_MAX)
+                return -EIO;
+
+        return 0;
+}
+
+static int z_machine_id_load(sd_id128_t *ret) {
+        sd_id128_t disk = {}, generated;
+        const char *path = zephyr_machine_id_path();
+        int i, r;
+
+        if (!path)
+                return -EINVAL;
+
+        r = id128_read(path, ID128_PLAIN, &disk);
+        if (r >= 0 && !sd_id128_is_null(disk)) {
+                *ret = disk;
+                return 0;
+        }
+
+        if (random_bytes(generated.bytes, sizeof(generated.bytes)) < 0)
+                return -ENOMEDIUM;
+
+        if (z_machine_id_write(path, generated) >= 0) {
+                /* Read back rather than trust our own value: if the broker and
+                 * a service asked at the same time, the file holds the winner's
+                 * id and both of them have to agree on it. */
+                r = id128_read(path, ID128_PLAIN, &disk);
+                if (r >= 0 && !sd_id128_is_null(disk)) {
+                        *ret = disk;
+                        return 0;
+                }
+                *ret = generated;
+                return 0;
+        }
+
+        /* Could not create it (already there from another thread that is still
+         * writing, or the volume is not writable / out of space). Re-read to
+         * converge on whatever ends up on disk. */
+        for (i = 0; i < 20; i++) {
+                r = id128_read(path, ID128_PLAIN, &disk);
+                if (r >= 0 && !sd_id128_is_null(disk)) {
+                        *ret = disk;
+                        return 0;
+                }
+                k_usleep(1000);
+        }
+
+        /* Degraded: hand out the value generated for this boot. The identity
+         * then changes on the next reboot, which is still better than failing
+         * every consumer that asks for a GUID. */
+        *ret = generated;
+        return 0;
+}
+
+#endif /* __ZEPHYR__ */
+
 _public_ int sd_id128_get_machine(sd_id128_t *ret) {
         static thread_local sd_id128_t saved_machine_id = {};
         int r;
@@ -84,12 +192,18 @@ _public_ int sd_id128_get_machine(sd_id128_t *ret) {
         assert_return(ret, -EINVAL);
 
         if (sd_id128_is_null(saved_machine_id)) {
+#ifdef __ZEPHYR__
+                r = z_machine_id_load(&saved_machine_id);
+                if (r < 0)
+                        return r;
+#else
                 r = id128_read("/etc/machine-id", ID128_PLAIN, &saved_machine_id);
                 if (r < 0) {
                         r = id128_read("/var/lib/dbus/machine-id", ID128_PLAIN, &saved_machine_id);
                         if (r < 0)
                                 return r;
                 }
+#endif
 
                 if (sd_id128_is_null(saved_machine_id))
                         return -ENOMEDIUM;
@@ -147,20 +261,25 @@ _public_ int sd_id128_randomize(sd_id128_t *ret) {
 }
 
 _public_ int sd_id128_get_machine_app_specific(sd_id128_t app_id, sd_id128_t *ret) {
-        sd_id128_t id;
-        int r;
-
-        assert_return(ret, -EINVAL);
-        id = \
+        /* Last-resort base id. It is only used when the machine id cannot be
+         * read or created; every unit then reports the same value. This is the
+         * historic behaviour of this port and is kept so that a failure never
+         * leaves the caller with an uninitialised id (ipmid ignores the return
+         * value of this call). */
+        sd_id128_t id = \
         ((sd_id128_t) { .bytes = { \
                 0x12, 0x34, 0x56, 0x78, \
                 0x9A, 0xBC, 0xDE, 0xF1, \
                 0x23, 0x45, 0x67, 0x89, \
                 0xAB, 0xCD, 0xEF, 0x12 \
         } });
-        // r = sd_id128_get_machine(&id);
-        // if (r < 0)
-        //         return r;
+
+        assert_return(ret, -EINVAL);
+
+        /* Base the derived id on the real machine id: that is what makes the
+         * IPMI Get Device GUID (0x08) and the Redfish Managers/bmc UUID unique
+         * per unit instead of being one constant shared by every BMC. */
+        (void) sd_id128_get_machine(&id);
 
         return sd_id128_get_app_specific(id, app_id, ret);
 }
