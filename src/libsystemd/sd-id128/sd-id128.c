@@ -8,6 +8,7 @@
 
 #ifdef __ZEPHYR__
 #include <zephyr/kernel.h>
+#include <config_fs.h>
 #endif
 
 #include "alloc-util.h"
@@ -18,6 +19,11 @@
 
 #include "hmac.h"
 
+#ifdef CONFIG_FS_ROOT_MNT
+#define MACHINE_ID_PATH CONFIG_FS_ROOT_MNT "/etc"
+#else
+#define MACHINE_ID_PATH "/etc"
+#endif
 
 _public_ char *sd_id128_to_string(sd_id128_t id, char s[SD_ID128_STRING_MAX]) {
         unsigned n;
@@ -86,14 +92,6 @@ _public_ int sd_id128_from_string(const char s[], sd_id128_t *ret) {
 
 /* Persistent machine id.
  *
- * It lives in the writable data volume (eMMC FAT), not in the rwfs overlay:
- * overlay is reserved for configuration, this is per-unit identity state. The
- * volume is not part of an A/B slot, so the id survives a slot switch.
- *
- * The path itself is supplied by the application, because the mount point is
- * an application Kconfig value (CONFIG_FS_ROOT_MNT) that basu cannot see;
- * hard-coding "/mnt" here would silently rot if that value ever changes.
- *
  * The id is created once, from the SoC TRNG (/dev/urandom -> sys_csrand_get()),
  * and never regenerated afterwards. Everything that needs a stable per-unit
  * identity derives from it:
@@ -105,7 +103,6 @@ _public_ int sd_id128_from_string(const char s[], sd_id128_t *ret) {
  *     IPMI Get System GUID (netfn 0x06 cmd 0x37) and Redfish
  *     /redfish/v1/Systems/system
  */
-extern const char *zephyr_machine_id_path(void);
 
 /* Returns 0 on success, a negative errno when the file could not be written.
  * O_EXCL is passed for the case where the filesystem layer honours it
@@ -136,11 +133,24 @@ static int z_machine_id_write(const char *path, sd_id128_t id) {
 
 static int z_machine_id_load(sd_id128_t *ret) {
         sd_id128_t disk = {}, generated;
-        const char *path = zephyr_machine_id_path();
-        int i, r;
+        
+        static const char *dir = MACHINE_ID_PATH;
+        static bool dir_ready;
 
-        if (!path)
-                return -EINVAL;
+        if (!dir_ready)
+        {
+                const int ret = fs_mkdir(dir);
+
+                /* Leave it for a later caller if the volume is not up yet; the library
+                * then falls back to a per-boot identity instead of failing outright. */
+                if (ret == 0 || ret == -EEXIST)
+                {
+                        dir_ready = true;
+                }
+        }
+
+        const char *path = MACHINE_ID_PATH "/machine-id";
+        int i, r;
 
         r = id128_read(path, ID128_PLAIN, &disk);
         if (r >= 0 && !sd_id128_is_null(disk)) {
