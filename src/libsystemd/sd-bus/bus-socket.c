@@ -23,6 +23,12 @@
 #define SNDBUF_SIZE (8*1024*1024)
 
 #ifdef __ZEPHYR__
+/* Latency probe hooks provided by the application (ipmi_lat.c); basu cannot
+ * include <ipmi_lat.h> and k_cycle_get_32() has no symbol to link against. */
+extern uint32_t ipmi_lat_cyc(void);
+extern void ipmi_lat_bus_step(unsigned int step, uint32_t cycles);
+extern void ipmi_lat_write_retry(unsigned int retries);
+
 /* Zephyr's recv() for AF_UNIX reads up to the pipe buffer size.
  * Use a thread-local (stack) buffer so multiple threads calling
  * recv() concurrently do not clobber each other's data.
@@ -946,7 +952,9 @@ int bus_socket_write_message(sd_bus *bus, sd_bus_message *m, size_t *idx) {
          * temporary resource exhaustion. We retry a few times with small delays. */
         int retry_count = 0;
         const int max_retries = 7;
-        
+        uint32_t _z_lat_t0 = ipmi_lat_cyc();
+        int _z_lat_ret = 1;
+
         do {
                 k = sendmsg(bus->output_fd, &mh, MSG_DONTWAIT);
                 
@@ -959,7 +967,8 @@ int bus_socket_write_message(sd_bus *bus, sd_bus_message *m, size_t *idx) {
                 /* Check if it's EAGAIN (resource temporarily unavailable) */
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
                         /* Not a retryable error */
-                        return -errno;
+                        _z_lat_ret = -errno;
+                        break;
                 }
                 
                 /* EAGAIN - retry with exponential backoff */
@@ -969,10 +978,22 @@ int bus_socket_write_message(sd_bus *bus, sd_bus_message *m, size_t *idx) {
                         k_usleep(100 * (1 << (retry_count - 1)));
                 } else {
                         /* Max retries exceeded, treat as non-blocking write failure */
-                        return 0;
+                        _z_lat_ret = 0;
+                        break;
                 }
         } while (retry_count <= max_retries);
-        
+
+        /* Step 5 of the latency probe: this whole function is a sub-step of
+         * dispatch_wqueue(), and the point of measuring it separately is that
+         * the loop above sleeps 100+200+...+6400 us before giving up. What the
+         * dump reports as "wqueue" is therefore a mix of syscalls and, up to
+         * 12.7 ms per attempt, plain sleeping. */
+        ipmi_lat_bus_step(5, ipmi_lat_cyc() - _z_lat_t0);
+        ipmi_lat_write_retry((unsigned int)retry_count);
+
+        if (_z_lat_ret <= 0)
+                return _z_lat_ret;
+
 #else
         k = sendmsg(bus->output_fd, &mh, MSG_DONTWAIT|MSG_NOSIGNAL);
 #endif

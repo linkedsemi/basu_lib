@@ -2271,6 +2271,24 @@ static int dispatch_track(sd_bus *bus) {
         return 1;
 }
 
+#ifdef __ZEPHYR__
+/* Latency probe hooks, provided by the application (ipmi_lat.c). basu cannot
+ * include <ipmi_lat.h>, and k_cycle_get_32() is a static inline in
+ * <zephyr/kernel.h> with no symbol to link against, hence the indirection. */
+extern uint32_t ipmi_lat_cyc(void);
+extern void ipmi_lat_bus_step(unsigned int step, uint32_t cycles);
+
+#define Z_LAT_STEP(i, expr)                                                 \
+        ({                                                                  \
+                uint32_t _z_lat_t0 = ipmi_lat_cyc();                        \
+                int _z_lat_r = (expr);                                      \
+                ipmi_lat_bus_step((i), ipmi_lat_cyc() - _z_lat_t0);         \
+                _z_lat_r;                                                   \
+        })
+#else
+#define Z_LAT_STEP(i, expr) (expr)
+#endif
+
 static int process_running(sd_bus *bus, bool hint_priority, int64_t priority, sd_bus_message **ret) {
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
         int r;
@@ -2278,25 +2296,25 @@ static int process_running(sd_bus *bus, bool hint_priority, int64_t priority, sd
         assert(bus);
         assert(IN_SET(bus->state, BUS_RUNNING, BUS_HELLO));
 
-        r = process_timeout(bus);
+        r = Z_LAT_STEP(0, process_timeout(bus));
         if (r != 0)
                 goto null_message;
 
-        r = dispatch_wqueue(bus);
+        r = Z_LAT_STEP(1, dispatch_wqueue(bus));
         if (r != 0)
                 goto null_message;
 
-        r = dispatch_track(bus);
+        r = Z_LAT_STEP(2, dispatch_track(bus));
         if (r != 0)
                 goto null_message;
 
-        r = dispatch_rqueue(bus, hint_priority, priority, &m);
+        r = Z_LAT_STEP(3, dispatch_rqueue(bus, hint_priority, priority, &m));
         if (r < 0)
                 return r;
         if (!m)
                 goto null_message;
 
-        r = process_message(bus, m);
+        r = Z_LAT_STEP(4, process_message(bus, m));
         if (r != 0)
                 goto null_message;
 
